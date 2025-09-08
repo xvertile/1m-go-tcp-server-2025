@@ -1,0 +1,21 @@
+# Build artifacts
+server
+client
+*.exe
+
+# Benchmark results
+benchmark_results_*
+
+# Logs
+*.log
+
+# Go build cache
+go.sum
+
+# IDE files
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
