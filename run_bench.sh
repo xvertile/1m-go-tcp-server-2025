@@ -4,7 +4,8 @@
 # Tests different Go TCP server implementations without Docker
 # Usage: ./run_bench.sh [connections] [duration] [server_types]
 
-set -e
+# Don't exit on errors in build phase, handle them gracefully
+# set -e
 
 # Default configuration
 CONNECTIONS=${1:-10000}
@@ -93,6 +94,9 @@ set_system_limits() {
 build_servers() {
     log "Building server implementations..."
     
+    # Track successful builds
+    BUILT_SERVERS=()
+    
     for name in "${!SERVERS[@]}"; do
         dir="${SERVERS[$name]}"
         if [[ ! -d "$dir" ]]; then
@@ -101,13 +105,20 @@ build_servers() {
         fi
         
         log "Building $name ($dir)..."
-        (cd "$dir" && go build -o server .) || {
-            error "Failed to build $name"
-            exit 1
-        }
+        if (cd "$dir" && go build -o server . 2>/dev/null); then
+            BUILT_SERVERS+=("$name")
+            success "Built $name successfully"
+        else
+            warn "Failed to build $name - skipping"
+        fi
     done
     
-    success "All servers built successfully"
+    if [[ ${#BUILT_SERVERS[@]} -eq 0 ]]; then
+        error "No servers built successfully"
+        exit 1
+    fi
+    
+    success "${#BUILT_SERVERS[@]} servers built successfully: ${BUILT_SERVERS[*]}"
 }
 
 build_client() {
@@ -332,24 +343,37 @@ main() {
     build_servers
     build_client
     
-    # Determine which servers to test
+    # Determine which servers to test (only successfully built ones)
     local servers_to_test=()
     if [[ "$SERVER_TYPES" == "all" ]]; then
-        servers_to_test=($(printf "%s\n" "${!SERVERS[@]}" | sort))
+        # Use only successfully built servers
+        servers_to_test=("${BUILT_SERVERS[@]}")
+        # Sort the array
+        IFS=$'\n' servers_to_test=($(sort <<<"${servers_to_test[*]}"))
+        unset IFS
     else
-        IFS=',' read -ra servers_to_test <<< "$SERVER_TYPES"
+        IFS=',' read -ra requested_servers <<< "$SERVER_TYPES"
+        # Filter to only include successfully built servers
+        for server in "${requested_servers[@]}"; do
+            if [[ " ${BUILT_SERVERS[*]} " =~ " $server " ]]; then
+                servers_to_test+=("$server")
+            else
+                warn "Requested server '$server' was not built successfully, skipping"
+            fi
+        done
     fi
     
-    log "Testing servers: ${servers_to_test[*]}"
+    if [[ ${#servers_to_test[@]} -eq 0 ]]; then
+        error "No servers available for testing"
+        exit 1
+    fi
+    
+    log "Testing ${#servers_to_test[@]} servers: ${servers_to_test[*]}"
     
     # Run benchmarks
     for server_name in "${servers_to_test[@]}"; do
-        if [[ -n "${SERVERS[$server_name]}" ]]; then
-            benchmark_server "$server_name" || warn "Failed to benchmark $server_name"
-            sleep 5  # Brief pause between tests
-        else
-            warn "Unknown server type: $server_name"
-        fi
+        benchmark_server "$server_name" || warn "Failed to benchmark $server_name"
+        sleep 5  # Brief pause between tests
     done
     
     # Generate final report
