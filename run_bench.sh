@@ -36,6 +36,9 @@ declare -A SERVERS=(
     ["cpu_goroutine"]="13_cpu_intensive_goroutine"
 )
 
+# Store benchmark results for final report
+declare -A BENCHMARK_RESULTS
+
 log() {
     echo -e "${BLUE}[$(date '+%H:%M:%S')]${NC} $1"
 }
@@ -184,14 +187,30 @@ run_client_worker() {
     echo $!
 }
 
+count_connections() {
+    if command -v ss &> /dev/null; then
+        ss -tan | grep ":$SERVER_PORT" | grep -c ESTAB 2>/dev/null || echo 0
+    elif command -v netstat &> /dev/null; then
+        netstat -tan | grep ":$SERVER_PORT" | grep -c ESTABLISHED 2>/dev/null || echo 0
+    else
+        echo 0
+    fi
+}
+
 benchmark_server() {
     local server_name=$1
     local results_file="${RESULTS_DIR}/${server_name}_results.txt"
+    local metrics_file="${RESULTS_DIR}/${server_name}_metrics.csv"
     
-    log "Benchmarking server: $server_name"
+    log "=========================================="
+    log "BENCHMARKING: $server_name"
+    log "Target Connections: $CONNECTIONS"
+    log "Duration: ${DURATION}s"
+    log "=========================================="
     
     # Start the server
     if ! start_server "$server_name"; then
+        error "Failed to start $server_name"
         return 1
     fi
     
@@ -199,8 +218,17 @@ benchmark_server() {
     local connections_per_worker=$((CONNECTIONS / CLIENT_WORKERS))
     local remainder=$((CONNECTIONS % CLIENT_WORKERS))
     
+    # Initialize metrics tracking
+    echo "timestamp,elapsed_time,connections,memory_mb,throughput_tps" > "$metrics_file"
+    local start_time=$(date +%s)
+    local start_ns=$(date +%s%N)
+    local max_connections=0
+    local total_messages=0
+    local connection_established_time=0
+    
     # Start client workers
     local worker_pids=()
+    log "Starting $CLIENT_WORKERS client workers..."
     for ((i=0; i<CLIENT_WORKERS; i++)); do
         local worker_connections=$connections_per_worker
         if [[ $i -eq 0 ]]; then
@@ -209,31 +237,66 @@ benchmark_server() {
         
         worker_pid=$(run_client_worker $i $worker_connections "$results_file")
         worker_pids+=($worker_pid)
+        log "  Worker $i: $worker_connections connections (PID: $worker_pid)"
     done
     
-    log "Started $CLIENT_WORKERS client workers, running for ${DURATION}s..."
-    
-    # Monitor connections
-    local start_time=$(date +%s)
-    local max_connections=0
+    # Wait for connections to establish
+    log "Waiting for connections to establish..."
+    local connection_start=$(date +%s)
+    local connections_established=false
     
     while [[ $(($(date +%s) - start_time)) -lt $DURATION ]]; do
-        # Count established connections
-        local current_connections
-        if command -v ss &> /dev/null; then
-            current_connections=$(ss -tan | grep ":$SERVER_PORT" | grep -c ESTAB || true)
-        elif command -v netstat &> /dev/null; then
-            current_connections=$(netstat -tan | grep ":$SERVER_PORT" | grep -c ESTABLISHED || true)
-        else
-            current_connections="unknown"
+        local current_time=$(date +%s)
+        local elapsed=$((current_time - start_time))
+        local current_connections=$(count_connections)
+        
+        # Check if connections are fully established
+        if [[ $connections_established == false && $current_connections -ge $((CONNECTIONS * 90 / 100)) ]]; then
+            connection_established_time=$((current_time - connection_start))
+            connections_established=true
+            success "Connections established in ${connection_established_time}s (${current_connections}/${CONNECTIONS})"
         fi
         
-        if [[ "$current_connections" != "unknown" && $current_connections -gt $max_connections ]]; then
+        # Track max connections
+        if [[ $current_connections -gt $max_connections ]]; then
             max_connections=$current_connections
         fi
         
-        sleep 5
+        # Get memory usage (RSS in KB, convert to MB)
+        local memory_mb=0
+        if [[ -n "$SERVER_PID" ]]; then
+            memory_mb=$(ps -o rss= -p "$SERVER_PID" 2>/dev/null | awk '{print int($1/1024)}' || echo 0)
+        fi
+        
+        # Calculate throughput from server logs (if available)
+        local throughput=0
+        local server_log="${RESULTS_DIR}/${server_name}_server.log"
+        if [[ -f "$server_log" ]] && command -v grep &> /dev/null; then
+            # Look for throughput indicators in recent log entries
+            local recent_messages=$(tail -10 "$server_log" 2>/dev/null | grep -o "ops.*rate.*[0-9]\+" | tail -1 | grep -o "[0-9]\+" || echo 0)
+            throughput=$recent_messages
+        fi
+        
+        # Log metrics every 5 seconds
+        if [[ $((elapsed % 5)) -eq 0 ]]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S'),$elapsed,$current_connections,$memory_mb,$throughput" >> "$metrics_file"
+            
+            # Real-time status
+            printf "\r${BLUE}[%02d:%02d]${NC} Connections: ${GREEN}%d${NC}/%d | Memory: ${YELLOW}%dMB${NC} | TPS: ${CYAN}%d${NC}" \
+                $((elapsed/60)) $((elapsed%60)) "$current_connections" "$CONNECTIONS" "$memory_mb" "$throughput"
+        fi
+        
+        sleep 1
     done
+    
+    echo ""  # New line after progress
+    
+    # Final measurements
+    local end_time=$(date +%s)
+    local end_ns=$(date +%s%N)
+    local total_time=$((end_time - start_time))
+    local final_connections=$(count_connections)
+    local final_memory=$(ps -o rss= -p "$SERVER_PID" 2>/dev/null | awk '{print int($1/1024)}' || echo 0)
     
     # Stop client workers
     log "Stopping client workers..."
@@ -241,29 +304,57 @@ benchmark_server() {
         kill $pid 2>/dev/null || true
     done
     
-    # Wait a bit for clients to finish
-    sleep 5
+    # Wait for clean shutdown and get final throughput metrics
+    sleep 3
     
-    # Collect results
-    echo "=== Benchmark Results for $server_name ===" > "$results_file"
-    echo "Timestamp: $(date)" >> "$results_file"
-    echo "Target Connections: $CONNECTIONS" >> "$results_file"
-    echo "Max Connections Observed: $max_connections" >> "$results_file"
-    echo "Duration: ${DURATION}s" >> "$results_file"
-    echo "Client Workers: $CLIENT_WORKERS" >> "$results_file"
-    echo "" >> "$results_file"
+    # Calculate average throughput from metrics
+    local avg_throughput=0
+    if [[ -f "$metrics_file" ]]; then
+        avg_throughput=$(awk -F',' 'NR>1 && $5>0 {sum+=$5; count++} END {if(count>0) print int(sum/count); else print 0}' "$metrics_file")
+    fi
     
-    # Analyze client logs for performance metrics
+    # Calculate latency (connection establishment time)
+    local latency="${connection_established_time}s"
+    if [[ $connection_established_time -eq 0 ]]; then
+        latency="N/A"
+    fi
+    
+    # Collect detailed results
+    {
+        echo "=== BENCHMARK RESULTS: $server_name ==="
+        echo "Date: $(date)"
+        echo ""
+        echo "=== Configuration ==="
+        echo "Target Connections: $CONNECTIONS"
+        echo "Duration: ${DURATION}s"
+        echo "Client Workers: $CLIENT_WORKERS"
+        echo ""
+        echo "=== Performance Results ==="
+        echo "Max Connections: $max_connections"
+        echo "Final Connections: $final_connections"
+        echo "Connection Establishment: $latency"
+        echo "Average Throughput: ${avg_throughput} TPS"
+        echo "Peak Memory Usage: ${final_memory} MB"
+        echo "Total Test Time: ${total_time}s"
+        echo ""
+        echo "=== Summary ==="
+        printf "%-25s %10s %10s\n" "Server Type" "Throughput" "Latency"
+        printf "%-25s %10s %10s\n" "$server_name" "${avg_throughput}" "$latency"
+        echo ""
+    } > "$results_file"
+    
+    # Append detailed logs
+    echo "=== Client Worker Logs ===" >> "$results_file"
     for ((i=0; i<CLIENT_WORKERS; i++)); do
         local worker_log="${results_file}_worker_${i}.log"
         if [[ -f "$worker_log" ]]; then
-            echo "=== Worker $i Log ===" >> "$results_file"
+            echo "--- Worker $i ---" >> "$results_file"
             tail -20 "$worker_log" >> "$results_file"
             echo "" >> "$results_file"
         fi
     done
     
-    # Get memory usage from server log
+    # Append server logs
     local server_log="${RESULTS_DIR}/${server_name}_server.log"
     if [[ -f "$server_log" ]]; then
         echo "=== Server Log (last 50 lines) ===" >> "$results_file"
@@ -272,48 +363,160 @@ benchmark_server() {
     
     stop_server
     
-    success "Benchmark completed for $server_name"
+    # Display summary
+    success "Benchmark completed for $server_name:"
+    success "  Max Connections: $max_connections/$CONNECTIONS"
+    success "  Throughput: ${avg_throughput} TPS"
+    success "  Latency: $latency"
+    success "  Memory: ${final_memory} MB"
+    
+    # Store results for final report
+    BENCHMARK_RESULTS["$server_name"]="${avg_throughput}:${latency}:${max_connections}:${final_memory}"
+    
     return 0
 }
 
 generate_report() {
     local report_file="${RESULTS_DIR}/benchmark_summary.txt"
     
-    log "Generating benchmark report..."
+    log "Generating comprehensive benchmark report..."
     
-    echo "=== TCP Server Benchmark Report ===" > "$report_file"
-    echo "Date: $(date)" >> "$report_file"
-    echo "Target Connections: $CONNECTIONS" >> "$report_file"
-    echo "Duration: ${DURATION}s" >> "$report_file"
-    echo "Client Workers: $CLIENT_WORKERS" >> "$report_file"
-    echo "Go Version: $(go version)" >> "$report_file"
-    echo "System: $(uname -a)" >> "$report_file"
-    echo "" >> "$report_file"
-    
-    # Summary table
-    echo "=== RESULTS SUMMARY ===" >> "$report_file"
-    printf "%-20s %-15s %-15s %-10s\n" "Server" "Max Connections" "Status" "Notes" >> "$report_file"
-    echo "$(printf '%.0s-' {1..70})" >> "$report_file"
-    
-    for name in "${!SERVERS[@]}"; do
-        local results_file="${RESULTS_DIR}/${name}_results.txt"
-        if [[ -f "$results_file" ]]; then
-            local max_conn=$(grep "Max Connections Observed:" "$results_file" | awk '{print $4}' || echo "unknown")
-            local status="COMPLETED"
-            printf "%-20s %-15s %-15s %-10s\n" "$name" "$max_conn" "$status" "" >> "$report_file"
+    # Create detailed report file
+    {
+        echo "=== Go TCP Server Benchmark Report 2025 ==="
+        echo "Date: $(date)"
+        echo "Target Connections: $CONNECTIONS"
+        echo "Duration: ${DURATION}s" 
+        echo "Client Workers: $CLIENT_WORKERS"
+        echo "Go Version: $(go version)"
+        echo "System: $(uname -a)"
+        echo ""
+        
+        # Performance Summary Table (like original format)
+        echo "=== PERFORMANCE RESULTS ==="
+        printf "%-30s %15s %10s\n" "Implementation" "Throughput(TPS)" "Latency"
+        echo "$(printf '%.0s-' {1..60})"
+        
+        # Sort results by throughput (descending)
+        local sorted_results=()
+        for server_name in "${!BENCHMARK_RESULTS[@]}"; do
+            local result="${BENCHMARK_RESULTS[$server_name]}"
+            local throughput=$(echo "$result" | cut -d':' -f1)
+            sorted_results+=("$throughput:$server_name")
+        done
+        
+        # Sort and display
+        if [[ ${#sorted_results[@]} -gt 0 ]]; then
+            IFS=$'\n' sorted=($(sort -rn -t: -k1 <<<"${sorted_results[*]}"))
+            unset IFS
+            
+            for entry in "${sorted[@]}"; do
+                local server_name=$(echo "$entry" | cut -d':' -f2)
+                local result="${BENCHMARK_RESULTS[$server_name]}"
+                local throughput=$(echo "$result" | cut -d':' -f1)
+                local latency=$(echo "$result" | cut -d':' -f2)
+                local max_conn=$(echo "$result" | cut -d':' -f3)
+                local memory=$(echo "$result" | cut -d':' -f4)
+                
+                # Map internal names to display names
+                local display_name="$server_name"
+                case "$server_name" in
+                    "simple") display_name="goroutine-per-conn" ;;
+                    "epoll") display_name="single epoll" ;;
+                    "epoll_throughput") display_name="epoll with metrics" ;;
+                    "prefork") display_name="prefork" ;;
+                    "workerpool") display_name="workerpool" ;;
+                    "io_epoll") display_name="io intensive epoll" ;;
+                    "io_goroutine") display_name="io intensive goroutine" ;;
+                    "cpu_epoll") display_name="cpu intensive epoll" ;;
+                    "cpu_goroutine") display_name="cpu intensive goroutine" ;;
+                esac
+                
+                printf "%-30s %15s %10s\n" "$display_name" "$throughput" "$latency"
+            done
         else
-            printf "%-20s %-15s %-15s %-10s\n" "$name" "N/A" "SKIPPED/FAILED" "" >> "$report_file"
+            echo "No benchmark results available"
         fi
-    done
-    
-    echo "" >> "$report_file"
-    echo "Detailed results available in: $RESULTS_DIR" >> "$report_file"
+        
+        echo ""
+        echo "=== DETAILED RESULTS ==="
+        for server_name in "${!BENCHMARK_RESULTS[@]}"; do
+            local result="${BENCHMARK_RESULTS[$server_name]}"
+            local throughput=$(echo "$result" | cut -d':' -f1)
+            local latency=$(echo "$result" | cut -d':' -f2)
+            local max_conn=$(echo "$result" | cut -d':' -f3)
+            local memory=$(echo "$result" | cut -d':' -f4)
+            
+            echo "--- $server_name ---"
+            echo "  Throughput: $throughput TPS"
+            echo "  Latency: $latency"
+            echo "  Max Connections: $max_conn"
+            echo "  Peak Memory: $memory MB"
+            echo ""
+        done
+        
+        echo "Detailed logs and metrics available in: $RESULTS_DIR"
+    } > "$report_file"
     
     success "Report generated: $report_file"
     
-    # Display summary to console
-    echo -e "\n${GREEN}=== BENCHMARK SUMMARY ===${NC}"
-    cat "$report_file"
+    # Display formatted summary to console
+    echo ""
+    echo -e "${GREEN}╔════════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${GREEN}║              TCP SERVER BENCHMARK RESULTS 2025            ║${NC}"
+    echo -e "${GREEN}╚════════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+    echo -e "${BLUE}Configuration:${NC}"
+    echo -e "  Target Connections: ${YELLOW}$CONNECTIONS${NC}"
+    echo -e "  Test Duration: ${YELLOW}${DURATION}s${NC}"
+    echo -e "  Client Workers: ${YELLOW}$CLIENT_WORKERS${NC}"
+    echo ""
+    echo -e "${BLUE}Performance Results:${NC}"
+    printf "${CYAN}%-30s %15s %10s${NC}\n" "Implementation" "Throughput(TPS)" "Latency"
+    echo "$(printf "${CYAN}%.0s─${NC}" {1..60})"
+    
+    # Display sorted results in console
+    if [[ ${#sorted_results[@]} -gt 0 ]]; then
+        IFS=$'\n' sorted=($(sort -rn -t: -k1 <<<"${sorted_results[*]}"))
+        unset IFS
+        
+        for entry in "${sorted[@]}"; do
+            local server_name=$(echo "$entry" | cut -d':' -f2)
+            local result="${BENCHMARK_RESULTS[$server_name]}"
+            local throughput=$(echo "$result" | cut -d':' -f1)
+            local latency=$(echo "$result" | cut -d':' -f2)
+            
+            # Color code by performance
+            local color="$NC"
+            if [[ $throughput -gt 300000 ]]; then
+                color="$GREEN"  # High performance
+            elif [[ $throughput -gt 100000 ]]; then
+                color="$YELLOW" # Medium performance
+            else
+                color="$RED"    # Lower performance
+            fi
+            
+            # Map to display name
+            local display_name="$server_name"
+            case "$server_name" in
+                "simple") display_name="goroutine-per-conn" ;;
+                "epoll") display_name="single epoll" ;;
+                "epoll_throughput") display_name="epoll with metrics" ;;
+                "prefork") display_name="prefork" ;;
+                "workerpool") display_name="workerpool" ;;
+                "io_epoll") display_name="io intensive epoll" ;;
+                "io_goroutine") display_name="io intensive goroutine" ;;
+                "cpu_epoll") display_name="cpu intensive epoll" ;;
+                "cpu_goroutine") display_name="cpu intensive goroutine" ;;
+            esac
+            
+            printf "${color}%-30s %15s %10s${NC}\n" "$display_name" "$throughput" "$latency"
+        done
+    fi
+    
+    echo ""
+    echo -e "${GREEN}Full report available at:${NC} $report_file"
+    echo ""
 }
 
 cleanup() {

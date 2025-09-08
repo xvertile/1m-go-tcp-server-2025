@@ -9,8 +9,9 @@ benchmark_results_*
 # Logs
 *.log
 
-# Go build cache
-go.sum
+# Go build cache and modules
+*/go.mod
+*/go.sum
 
 # IDE files
 .vscode/
